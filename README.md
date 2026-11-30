@@ -57,7 +57,7 @@ You can and should also validate a NAND backup like so:
 python3 net_pull.py verify 20 0 end UserDataRoot.bin
 ```
 
-This will generate and compare hashes of chunks on both console and PC, and if any parts differ, it'll compare them byte by byte. You should expect some minor changes between dump and validate, as the system is running while we're doing this. If you see major differences, dump again :(
+This will generate and compare hashes of chunks on both console and PC, and if any parts differ, it'll compare them byte by byte. You should expect some minor changes between dump and validate, as the system is running while we're doing this. If you see major differences, dump again :( I generally see 4 blocks with differences, and the number of bytes that differ within are 6900972, 4035, 255 and 35 respectively. Yours may be slightly more or less. "Major differences" is supposed to mean any sort of major corruption or data getting offset somehow, not a few blocks with a few megabytes of changes.
 
 ## Building
 
