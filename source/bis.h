@@ -44,9 +44,11 @@ typedef struct {
     char name[32];       // libnx's FsBisPartitionId name, or "Unknown_NN"
     const char* alias;   // familiar name (Switch 1 GPT label), or NULL
     bool known;          // id is in the static table below
-    bool openable;       // OpenBisStorage succeeded and GetSize returned a non-negative size
+    bool openable;       // OpenBisStorage (or OpenBisFileSystem) succeeded
+    bool is_fs;          // true when opened via OpenBisFileSystem instead of OpenBisStorage
+    int file_count;      // number of files found when is_fs is true
     Result open_rc;      // last OpenBisStorage/GetSize result (0 when openable)
-    s64 size;            // bytes, valid when openable
+    s64 size;            // bytes, valid when openable (sum of file sizes when is_fs)
 } BisPartition;
 
 typedef struct {
@@ -139,8 +141,9 @@ typedef struct {
     const char* stage;
     s64 fail_offset;        // partition offset of the failing read/write, -1 otherwise
     int part_index;         // part being written at failure, -1 otherwise
-    int parts;              // part files written (when Ok)
+    int parts;              // part files written (or files dumped when is_fs)
     bool multi;
+    bool is_fs;             // true when dumped via OpenBisFileSystem into a directory
     s64 size;               // bytes dumped (when Ok)
     u64 elapsed_ns;
     u8 sha256[32];          // SHA-256 of the whole partition image

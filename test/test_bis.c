@@ -4,6 +4,9 @@
 // Independent oracles: part contents are compared with the source image byte for byte, the
 // .sha256 sidecar is checked by coreutils sha256sum -c, and the whole-image hash is compared
 // with what sha256sum prints for the source image.
+#ifdef __APPLE__
+#define _DARWIN_C_SOURCE
+#endif
 #define _POSIX_C_SOURCE 200809L
 #include <dirent.h>
 #include <errno.h>
@@ -1414,6 +1417,114 @@ static void test_serve(void) {
           "the network result codes have no names");
 }
 
+static bool fs_cancel_after_one(void* user, const BisProgress* pg) {
+    (void)pg;
+    int* left = user;
+    return --(*left) > 0;
+}
+
+static void test_bis_filesystem(void) {
+    world();
+    char bisfs_root[640], p1[768], p2[768], p3[768], d1[768], d2[768];
+    snprintf(bisfs_root, sizeof bisfs_root, "%s/bisfs28", g_img);
+    mkdir(bisfs_root, 0755);
+    snprintf(d1, sizeof d1, "%s/sub", bisfs_root);
+    mkdir(d1, 0755);
+    snprintf(d2, sizeof d2, "%s/empty_dir", bisfs_root);
+    mkdir(d2, 0755);
+
+    snprintf(p1, sizeof p1, "%s/cal.bin", bisfs_root);
+    snprintf(p2, sizeof p2, "%s/sub/cert.bin", bisfs_root);
+    snprintf(p3, sizeof p3, "%s/zero.bin", bisfs_root);
+    shim_make_image(p1, 10000, 0x2801, NULL, 0);
+    shim_make_image(p2, 25000, 0x2802, NULL, 0);
+    shim_make_image(p3, 0, 0x2803, NULL, 0);
+
+    // Simulate Switch 2: OpenBisStorage(28) returns PermissionDenied, OpenBisFileSystem(28) works.
+    shim_storage_deny(28, 0x320002);
+    shim_bisfs_set(28, bisfs_root);
+
+    BisTable t;
+    bis_scan_as(&t, true);
+    const BisPartition* cal = NULL;
+    for (int i = 0; i < t.count; i++) {
+        if (t.parts[i].id == 28) cal = &t.parts[i];
+    }
+    CHECK(cal != NULL, "CalibrationFile (28) should be listed");
+    if (!cal) return;
+    CHECK(cal->openable, "CalibrationFile should be openable via OpenBisFileSystem");
+    CHECK(cal->is_fs, "CalibrationFile should be flagged is_fs");
+    CHECK(cal->file_count == 3, "file_count expected 3, got %d", cal->file_count);
+    CHECK(cal->size == 35000, "size expected 35000, got %lld", (long long)cal->size);
+    CHECK(strcmp(cal->name, "CalibrationFile") == 0, "name=%s", cal->name);
+
+    // Partial range dump on a filesystem partition is refused at plan.
+    BisDumpResult r;
+    BisRange partial = { 0, 512 };
+    CHECK(bis_dump_range(cal, &g_fs, OUT_DIR, true, &partial, NULL, &r) == BisDump_Error,
+          "partial dump of fs partition should fail");
+    CHECK(strcmp(r.stage, "plan") == 0, "partial fs refusal stage=%s", r.stage);
+
+    // Full dump of CalibrationFile.
+    CHECK(bis_dump(cal, &g_fs, OUT_DIR, true, NULL, &r) == BisDump_Ok,
+          "bis_dump(CalibrationFile) failed: %s (rc=%08x)", r.message, (unsigned)r.rc);
+    CHECK(r.is_fs, "result should have is_fs=true");
+    CHECK(r.parts == 3, "expected 3 files dumped, got %d", r.parts);
+    CHECK(r.size == 35000, "expected 35000 bytes dumped, got %lld", (long long)r.size);
+
+    char out_p1[768], out_p2[768], out_p3[768], out_d2[768];
+    snprintf(out_p1, sizeof out_p1, "%s%s/CalibrationFile/cal.bin", g_sd, OUT_DIR);
+    snprintf(out_p2, sizeof out_p2, "%s%s/CalibrationFile/sub/cert.bin", g_sd, OUT_DIR);
+    snprintf(out_p3, sizeof out_p3, "%s%s/CalibrationFile/zero.bin", g_sd, OUT_DIR);
+    snprintf(out_d2, sizeof out_d2, "%s%s/CalibrationFile/empty_dir", g_sd, OUT_DIR);
+    CHECK(shim_files_equal(p1, out_p1), "cal.bin content mismatch");
+    CHECK(shim_files_equal(p2, out_p2), "sub/cert.bin content mismatch");
+    CHECK(shim_files_equal(p3, out_p3), "zero.bin content mismatch");
+    struct stat st;
+    CHECK(stat(out_d2, &st) == 0 && S_ISDIR(st.st_mode), "empty_dir should be preserved");
+
+    // Verify sha256sum -c passes on CalibrationFile.sha256!
+    char cmd[1024];
+    snprintf(cmd, sizeof cmd, "cd '%s%s' && sha256sum -c CalibrationFile.sha256 >/dev/null 2>&1",
+             g_sd, OUT_DIR);
+    CHECK(system(cmd) == 0, "sha256sum -c CalibrationFile.sha256 failed");
+
+    // Verify bis_outputs_exist and bis_outputs_size see the dumped directory.
+    CHECK(bis_outputs_exist(&g_fs, OUT_DIR, "CalibrationFile"), "outputs should exist");
+    CHECK(bis_outputs_size(&g_fs, OUT_DIR, "CalibrationFile") >= 35000,
+          "outputs size should include directory contents");
+
+    // Verify replace works cleanly on a second dump.
+    CHECK(bis_dump(cal, &g_fs, OUT_DIR, true, NULL, &r) == BisDump_Ok,
+          "second bis_dump(CalibrationFile) failed: %s", r.message);
+
+    // Verify cancel cleans up outputs.
+    int stop_at = 1;
+    BisCallbacks cancel_cb = { &stop_at, fs_cancel_after_one, NULL };
+    CHECK(bis_dump(cal, &g_fs, OUT_DIR, true, &cancel_cb, &r) == BisDump_Cancelled,
+          "expected cancel");
+    CHECK(!bis_outputs_exist(&g_fs, OUT_DIR, "CalibrationFile"),
+          "cancelled fs dump should remove outputs");
+
+    // Verify network FSLIST and FSREAD.
+    {
+        FakeLink f;
+        NbeLink link;
+        BisServeResult sr;
+        const BisCallbacks nocb = { NULL, NULL, NULL };
+        fake_link(&f, &link, "FSLIST 28\nFSREAD 28 /sub/cert.bin\n");
+        bis_serve(&link, &t, &nocb, &sr);
+        f.out[f.out_len] = '\0';
+        CHECK(sr.rc == 0 && !sr.refused, "FSLIST/FSREAD failed: stage=%s rc=%08x",
+              sr.stage, (unsigned)sr.rc);
+        CHECK(sr.sent == 25000, "FSREAD sent=%lld expected 25000", (long long)sr.sent);
+        CHECK(strstr(f.out, "FILE 25000 /sub/cert.bin\n") != NULL,
+              "FSLIST output missing /sub/cert.bin");
+        CHECK(strstr(f.out, "DIR /empty_dir\n") != NULL,
+              "FSLIST output missing /empty_dir");
+    }
+}
+
 int main(void) {
     struct { const char* name; void (*fn)(void); } tests[] = {
         { "plan", test_plan },
@@ -1441,6 +1552,7 @@ int main(void) {
 
         { "partial", test_partial },
         { "serve", test_serve },
+        { "bis filesystem", test_bis_filesystem },
     };
     for (size_t i = 0; i < sizeof tests / sizeof tests[0]; i++) {
         const int before_checks = g_checks, before_failures = g_failures;

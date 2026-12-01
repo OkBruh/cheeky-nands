@@ -121,7 +121,7 @@ def ask(a, request, on_bytes=None, progress=None):
     s = socket.create_connection((a.host, a.port), timeout=a.timeout)
     try:
         f = s.makefile("rb")
-        s.sendall(request.encode("ascii") + b"\n")
+        s.sendall(request.encode("utf-8") + b"\n")
 
         heart = None
         if request.startswith("HASH"):
@@ -154,6 +154,55 @@ def ask(a, request, on_bytes=None, progress=None):
                     raise ConnectionError("the console closed the connection during LIST")
                 line = raw.decode("ascii", "replace").rstrip("\r\n")
             return rows, line
+
+        if request.startswith("FSLIST "):
+            dirs, files = [], []
+            line = head
+            while line != "END":
+                if line.startswith("DIR "):
+                    dirs.append(line[4:])
+                elif line.startswith("FILE "):
+                    parts = line[5:].split(" ", 1)
+                    if len(parts) != 2:
+                        raise ProtocolError("unexpected FILE line during FSLIST: " + line)
+                    files.append((int(parts[0]), parts[1]))
+                else:
+                    raise ProtocolError("unexpected line during FSLIST: " + line)
+                raw = f.readline()
+                if not raw.endswith(b"\n"):
+                    raise ConnectionError("the console closed the connection during FSLIST")
+                line = raw.decode("utf-8", "replace").rstrip("\r\n")
+            return dirs, files
+
+        if request.startswith("FSREAD "):
+            fields = head.split()
+            try:
+                if fields[0] != "OK":
+                    raise ValueError
+                length = int(fields[1])
+            except (ValueError, IndexError):
+                raise ProtocolError("unexpected answer to %s: %s" % (request, head))
+            digest = hashlib.sha256()
+            left = length
+            while left:
+                data = f.read(min(CHUNK, left))
+                if not data:
+                    raise ConnectionError(
+                        "the console stopped after %d of %d bytes" % (length - left, length))
+                digest.update(data)
+                left -= len(data)
+                if on_bytes:
+                    on_bytes(data)
+            tail = f.readline()
+            if not tail.endswith(b"\n"):
+                raise ConnectionError("the console closed the connection before its hash")
+            tail = tail.decode("ascii", "replace").strip()
+            if not tail.startswith("SHA256 ") or len(tail) != 7 + 64:
+                raise ProtocolError("no hash after the answer to %s: %r" % (request, tail))
+            if tail[7:] != digest.hexdigest():
+                raise ProtocolError("hash mismatch: the console says %s, the bytes hash to %s"
+                                    % (tail[7:], digest.hexdigest()))
+            return tail[7:], length
 
         fields = head.split()
         try:
@@ -428,6 +477,48 @@ def cmd_read(a):
         % (a.file, fmt(have), a.id, a.start, end, digest))
 
 
+def _safe_rel(remote_path):
+    rel = remote_path.lstrip("/")
+    norm = os.path.normpath(rel)
+    if norm in ("", ".") or norm.startswith("..") or os.path.isabs(norm):
+        raise ProtocolError("unsafe remote path: %r" % (remote_path,))
+    return norm
+
+
+def cmd_fslist(a):
+    dirs, files = ask(a, "FSLIST %d" % a.id)
+    for d in dirs:
+        print("DIR   %s" % d)
+    total = 0
+    for sz, path in files:
+        total += sz
+        print("FILE  %12d  %s" % (sz, path))
+    log("%d dir(s), %d file(s), %s in total" % (len(dirs), len(files), fmt(total)))
+
+
+def cmd_fsdump(a):
+    dirs, files = ask(a, "FSLIST %d" % a.id)
+    os.makedirs(a.dir, exist_ok=True)
+    for d in dirs:
+        os.makedirs(os.path.join(a.dir, _safe_rel(d)), exist_ok=True)
+    sha_lines = []
+    total = 0
+    for sz, path in files:
+        rel = _safe_rel(path)
+        dst = os.path.join(a.dir, rel)
+        os.makedirs(os.path.dirname(dst), exist_ok=True)
+        with open(dst, "wb") as out:
+            digest, got_len = ask(a, "FSREAD %d %s" % (a.id, path), on_bytes=out.write)
+        if got_len != sz:
+            log("warning: %s reported %d bytes during FSLIST, transferred %d" % (path, sz, got_len))
+        total += got_len
+        sha_lines.append("%s  %s\n" % (digest, rel.replace(os.sep, "/")))
+        log("  %s (%s)" % (path, fmt(got_len)))
+    with open(os.path.join(a.dir, "SHA256SUMS"), "w") as sf:
+        sf.writelines(sha_lines)
+    log("%s: done, %d file(s), %s in total" % (a.dir, len(files), fmt(total)))
+
+
 def main():
     p = argparse.ArgumentParser(description=__doc__.split("\n\n")[0],
                                 formatter_class=argparse.RawDescriptionHelpFormatter)
@@ -466,6 +557,11 @@ def main():
                          "from the file's; for at most this many pieces (default %(default)s, 0: none)")
     pv.add_argument("--count", type=int, default=0,
                     help="check only this many pieces, spread over the range (default: all)")
+    pfl = sub.add_parser("fslist", help="list files in a BIS filesystem partition (e.g. 28)")
+    pfl.add_argument("id", type=lambda x: int(x, 0), help="partition id (e.g. 28 for CalibrationFile)")
+    pfd = sub.add_parser("fsdump", help="dump all files in a BIS filesystem partition to a directory")
+    pfd.add_argument("id", type=lambda x: int(x, 0), help="partition id (e.g. 28 for CalibrationFile)")
+    pfd.add_argument("dir", help="local output directory")
     a = p.parse_args()
     try:
         if a.command == "ping":
@@ -474,6 +570,10 @@ def main():
             cmd_list(a)
         elif a.command == "verify":
             cmd_verify(a)
+        elif a.command == "fslist":
+            cmd_fslist(a)
+        elif a.command == "fsdump":
+            cmd_fsdump(a)
         else:
             cmd_read(a)
     except (ProtocolError, ConnectionError, socket.timeout, OSError) as e:

@@ -172,12 +172,17 @@ static void draw_menu(void) {
         bis_plan(&plan, OUT_DIR, p->name, p->size, g_split);
         nbe_fmt_size(sz, sizeof sz, p->size);
         if (p->openable) {
-            file_name_of(file, sizeof file, plan.base);
-            if (plan.multi)
-                snprintf(line, sizeof line, "[A] dump %s: %s -> %s.00 .. .%02d (%d files)",
-                         p->name, sz, file, plan.parts - 1, plan.parts);
-            else
-                snprintf(line, sizeof line, "[A] dump %s: %s -> %s (1 file)", p->name, sz, file);
+            if (p->is_fs) {
+                snprintf(line, sizeof line, "[A] dump %s: %s -> %s/ (%d file(s))",
+                         p->name, sz, p->name, p->file_count);
+            } else {
+                file_name_of(file, sizeof file, plan.base);
+                if (plan.multi)
+                    snprintf(line, sizeof line, "[A] dump %s: %s -> %s.00 .. .%02d (%d files)",
+                             p->name, sz, file, plan.parts - 1, plan.parts);
+                else
+                    snprintf(line, sizeof line, "[A] dump %s: %s -> %s (1 file)", p->name, sz, file);
+            }
         } else {
             char rs[64];
             nbe_fmt_result(rs, sizeof rs, p->open_rc);
@@ -200,8 +205,13 @@ static void draw_menu(void) {
             const BisPartition* p = &g_table.parts[row - 1];
             if (p->openable) {
                 nbe_fmt_size(sz, sizeof sz, p->size);
-                snprintf(line, sizeof line, "%3u] %-31.31s %10s  %s", p->id, p->name, sz,
-                         p->alias ? p->alias : "");
+                if (p->is_fs) {
+                    snprintf(line, sizeof line, "%3u] %-31.31s %10s  %s%s[FS]", p->id, p->name, sz,
+                             p->alias ? p->alias : "", p->alias ? " " : "");
+                } else {
+                    snprintf(line, sizeof line, "%3u] %-31.31s %10s  %s", p->id, p->name, sz,
+                             p->alias ? p->alias : "");
+                }
             } else {
                 char rs[64]; // "0x00320002 PermissionDenied" does not fit a size buffer
                 nbe_fmt_result(rs, sizeof rs, p->open_rc);
@@ -474,7 +484,10 @@ static bool ask_dump_one(const BisPartition* p) {
     snprintf(text[n], sizeof text[n], "Dump %s (id %u, %s) to the SD card?", p->name, p->id, sz);
     lines[n] = text[n];
     n++;
-    if (plan.multi)
+    if (p->is_fs)
+        snprintf(text[n], sizeof text[n], "writes %s/ (%d file(s), %s)",
+                 p->name, p->file_count, sz);
+    else if (plan.multi)
         snprintf(text[n], sizeof text[n], "writes %s.00 .. .%02d: %d files of up to 4 GiB each",
                  file, plan.parts - 1, plan.parts);
     else
@@ -701,6 +714,10 @@ static void action_dump_partial(void) {
     if (!p->openable) {
         nbe_fmt_result(rs, sizeof rs, p->open_rc);
         ui_log("%s cannot be opened [%s]", p->name, rs);
+        return;
+    }
+    if (p->is_fs) {
+        ui_log("%s is a filesystem partition: use [A] to dump its files", p->name);
         return;
     }
 

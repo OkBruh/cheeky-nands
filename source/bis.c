@@ -1,6 +1,7 @@
 #include "bis.h"
 #include <stdarg.h>
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include <time.h>
 #include "nbe_fmt.h"
@@ -80,6 +81,108 @@ bool bis_file_exists(FsFileSystem* sd, const char* path) {
     return R_SUCCEEDED(fsFsGetEntryType(sd, path, &type));
 }
 
+// Join `dir` (e.g. "/" or "/a/b") and `name` into a FS_MAX_PATH buffer.
+static bool fs_join_path(char out[FS_MAX_PATH], const char* dir, const char* name) {
+    int n;
+    if (strcmp(dir, "/") == 0)
+        n = snprintf(out, FS_MAX_PATH, "/%s", name);
+    else
+        n = snprintf(out, FS_MAX_PATH, "%s/%s", dir, name);
+    if (n <= 0 || n >= FS_MAX_PATH) {
+        out[0] = '\0';
+        return false;
+    }
+    return true;
+}
+
+typedef struct {
+    char (*paths)[FS_MAX_PATH];
+    size_t count;
+    size_t cap;
+} DirStack;
+
+static bool dir_stack_push(DirStack* s, const char* path) {
+    if (s->count == s->cap) {
+        const size_t ncap = s->cap ? s->cap * 2 : 16;
+        char (*np)[FS_MAX_PATH] = realloc(s->paths, ncap * sizeof *np);
+        if (!np) return false;
+        s->paths = np;
+        s->cap = ncap;
+    }
+    snprintf(s->paths[s->count], FS_MAX_PATH, "%s", path);
+    s->count++;
+    return true;
+}
+
+static void dir_stack_free(DirStack* s) {
+    free(s->paths);
+    s->paths = NULL;
+    s->count = s->cap = 0;
+}
+
+// Read-only traversal of a filesystem directory tree: sums all file sizes and counts files.
+static Result fs_measure_tree(FsFileSystem* fs, const char* root_path, s64* out_bytes,
+                              int* out_files) {
+    DirStack stack = { NULL, 0, 0 };
+    FsDirectoryEntry* entries = malloc(32 * sizeof *entries);
+    Result rc = 0;
+    s64 bytes = 0;
+    int files = 0;
+
+    if (!entries || !dir_stack_push(&stack, root_path)) {
+        free(entries);
+        dir_stack_free(&stack);
+        return NBE_RC_BAD_SIZE;
+    }
+
+    while (stack.count > 0 && R_SUCCEEDED(rc)) {
+        char cur[FS_MAX_PATH];
+        memcpy(cur, stack.paths[--stack.count], FS_MAX_PATH);
+
+        FsDir dir;
+        memset(&dir, 0, sizeof dir);
+        rc = fsFsOpenDirectory(fs, cur, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &dir);
+        if (R_FAILED(rc)) break;
+
+        for (;;) {
+            s64 n = 0;
+            rc = fsDirRead(&dir, &n, 32, entries);
+            if (R_FAILED(rc) || n <= 0) break;
+            for (s64 i = 0; i < n; i++) {
+                if (entries[i].name[0] == '\0' || strcmp(entries[i].name, ".") == 0 ||
+                    strcmp(entries[i].name, "..") == 0)
+                    continue;
+                if (entries[i].type == FsDirEntryType_Dir) {
+                    char sub[FS_MAX_PATH];
+                    if (fs_join_path(sub, cur, entries[i].name)) {
+                        if (!dir_stack_push(&stack, sub)) {
+                            rc = NBE_RC_BAD_SIZE;
+                            break;
+                        }
+                    }
+                } else if (entries[i].type == FsDirEntryType_File) {
+                    if (entries[i].file_size < 0) {
+                        rc = NBE_RC_BAD_SIZE;
+                        break;
+                    }
+                    bytes += entries[i].file_size;
+                    files++;
+                }
+            }
+            if (R_FAILED(rc)) break;
+        }
+        fsDirClose(&dir);
+    }
+
+    free(entries);
+    dir_stack_free(&stack);
+    if (R_SUCCEEDED(rc)) {
+        if (out_bytes) *out_bytes = bytes;
+        if (out_files) *out_files = files;
+    }
+    return rc;
+}
+
 // What a walk over a dump's output files found.
 typedef struct {
     bool remove;   // in: delete each file that exists
@@ -89,11 +192,12 @@ typedef struct {
     Result error;  // out: first failing deletion or measurement, or 0
 } OutputWalk;
 
-// Visit every file this tool writes for one dump name: the un-split file, the .sha256 and the
-// .info, then parts 00..99. The metadata files come first on purpose: if a deletion fails, the
-// part files that hold the data are the ones still there.
+// Visit every file (and directory, for BIS filesystem dumps) this tool writes for one dump name:
+// the un-split file, the .sha256 and the .info, parts 00..99, and "<out_dir>/<name>" directory.
+// The metadata files come first on purpose: if a deletion fails, the data files are the ones
+// still there.
 static void walk_outputs(FsFileSystem* sd, const char* base, const char* sha, const char* info,
-                         OutputWalk* w) {
+                         const char* dir_path, OutputWalk* w) {
     char path[FS_MAX_PATH];
     const char* fixed[3] = { base, sha, info };
 
@@ -124,14 +228,36 @@ static void walk_outputs(FsFileSystem* sd, const char* base, const char* sha, co
             }
         }
     }
+
+    if (dir_path && dir_path[0]) {
+        FsDirEntryType type = FsDirEntryType_File;
+        if (R_SUCCEEDED(fsFsGetEntryType(sd, dir_path, &type)) && type == FsDirEntryType_Dir) {
+            w->any = true;
+            if (w->measure) {
+                s64 dir_bytes = 0;
+                const Result rc = fs_measure_tree(sd, dir_path, &dir_bytes, NULL);
+                if (R_FAILED(rc)) {
+                    if (!w->error) w->error = rc;
+                } else {
+                    w->total += dir_bytes;
+                }
+            }
+            if (w->remove) {
+                const Result rc = fsFsDeleteDirectoryRecursively(sd, dir_path);
+                if (R_FAILED(rc) && !w->error) w->error = rc;
+            }
+        }
+    }
 }
 
 static OutputWalk run_walk(FsFileSystem* sd, const char* out_dir, const char* name, bool remove,
                            bool measure) {
-    char base[FS_MAX_PATH], sha[FS_MAX_PATH], info[FS_MAX_PATH];
+    char base[FS_MAX_PATH], sha[FS_MAX_PATH], info[FS_MAX_PATH], dir_path[FS_MAX_PATH];
     OutputWalk w = { remove, measure, false, 0, 0 };
     name_paths(base, sha, info, out_dir, name);
-    walk_outputs(sd, base, sha, info, &w);
+    const int d = snprintf(dir_path, sizeof dir_path, "%s/%s", out_dir, name);
+    if (d <= 0 || d >= (int)sizeof dir_path) dir_path[0] = '\0';
+    walk_outputs(sd, base, sha, info, dir_path, &w);
     return w;
 }
 
@@ -181,12 +307,33 @@ void bis_scan_as(BisTable* t, bool switch2) {
         const BisKnown* k = find_known(id);
         FsStorage st;
         s64 size = -1;
+        bool is_fs = false;
+        int file_count = 0;
 
         Result rc = fsOpenBisStorage(&st, (FsBisPartitionId)id);
         if (R_SUCCEEDED(rc)) {
             rc = fsStorageGetSize(&st, &size);
             fsStorageClose(&st);
             if (R_SUCCEEDED(rc) && size < 0) rc = NBE_RC_BAD_SIZE;
+        } else if (id == 28) {
+            // CalibrationFile (PRODINFOF, id 28) denies OpenBisStorage on Switch 2 but can be
+            // mounted and read cleanly via OpenBisFileSystem. Other BIS filesystems (such as
+            // System/User) hold live locked files while HOS is running, so only id 28 uses this.
+            FsFileSystem fs;
+            memset(&fs, 0, sizeof fs);
+            Result fs_rc = fsOpenBisFileSystem(&fs, (FsBisPartitionId)id, "");
+            if (R_SUCCEEDED(fs_rc)) {
+                s64 fs_bytes = 0;
+                int fs_files = 0;
+                fs_rc = fs_measure_tree(&fs, "/", &fs_bytes, &fs_files);
+                fsFsClose(&fs);
+                if (R_SUCCEEDED(fs_rc) && fs_bytes >= 0) {
+                    rc = 0;
+                    size = fs_bytes;
+                    file_count = fs_files;
+                    is_fs = true;
+                }
+            }
         }
 
         const bool ok = R_SUCCEEDED(rc);
@@ -198,6 +345,8 @@ void bis_scan_as(BisTable* t, bool switch2) {
         p->id = id;
         p->known = k != NULL;
         p->openable = ok;
+        p->is_fs = is_fs;
+        p->file_count = file_count;
         p->open_rc = rc;
         p->size = ok ? size : 0;
         if (k) {
@@ -287,6 +436,33 @@ static Result io_write(FsFile* f, s64 off, const u8* buf, size_t n) {
     return 0;
 }
 
+static Result io_file_read(FsFile* f, s64 off, u8* buf, size_t n, u64* out_read) {
+    u64 got = 0;
+    Result rc = fsFileRead(f, off, buf, n, FsReadOption_None, &got);
+    if (R_VALUE(rc) != RC_BUFFER_UNUSABLE) {
+        if (out_read) *out_read = got;
+        return rc;
+    }
+
+    g_used_bounce = true;
+    u8 tmp[0x4000];
+    u64 total = 0;
+    for (size_t d = 0; d < n; d += sizeof tmp) {
+        const size_t m = n - d < sizeof tmp ? n - d : sizeof tmp;
+        u64 chunk_got = 0;
+        rc = fsFileRead(f, off + (s64)d, tmp, m, FsReadOption_None, &chunk_got);
+        if (R_FAILED(rc)) {
+            if (out_read) *out_read = total;
+            return rc;
+        }
+        memcpy(buf + d, tmp, (size_t)chunk_got);
+        total += chunk_got;
+        if (chunk_got < m) break;
+    }
+    if (out_read) *out_read = total;
+    return 0;
+}
+
 // Does the first chunk look like plain data? The encrypted BIS partitions are mounted by FS on
 // top of its own decryption layer, so an OpenBisStorage read of them is expected to yield
 // plaintext; this records whether it did, because dumps taken through FS then differ from raw
@@ -366,9 +542,414 @@ u64 bis_now_ns(void) {
 #endif
 }
 
+// Dump a BIS partition opened via OpenBisFileSystem into "<out_dir>/<name>/", preserving
+// its directory structure, plus "<out_dir>/<name>.sha256" and "<out_dir>/<name>.info".
+// Read-only towards NAND: never modifies `bis_fs`.
+static BisDumpStatus bis_dump_fs(const BisPartition* part, FsFileSystem* sd, const char* out_dir,
+                                 const BisCallbacks* cb, BisDumpResult* r) {
+    FsFileSystem bis_fs;
+    FsDir dir;
+    FsFile src_f, dst_f;
+    TextWriter sha_w;
+    Sha256Context whole;
+    DirStack stack = { NULL, 0, 0 };
+    FsDirectoryEntry* entries = NULL;
+    char dir_root[FS_MAX_PATH], sha_path[FS_MAX_PATH], info_path[FS_MAX_PATH];
+    bool bis_open = false, dir_open = false, src_open = false, dst_open = false;
+    bool sha_open = false, ok = false, replacing = false;
+    s64 total_bytes = 0, done = 0;
+    int total_files = 0, files_dumped = 0;
+    const u64 t0 = bis_now_ns();
+
+    memset(&bis_fs, 0, sizeof bis_fs);
+    memset(&dir, 0, sizeof dir);
+    memset(&src_f, 0, sizeof src_f);
+    memset(&dst_f, 0, sizeof dst_f);
+    memset(&sha_w, 0, sizeof sha_w);
+    memset(r, 0, sizeof *r);
+    g_used_bounce = false;
+    r->status = BisDump_Error;
+    r->stage = "plan";
+    r->fail_offset = -1;
+    r->part_index = -1;
+    r->plaintext = -1;
+    r->is_fs = true;
+    snprintf(r->stem, sizeof r->stem, "%s", part->name);
+
+    {
+        const int d = snprintf(dir_root, sizeof dir_root, "%s/%s", out_dir, part->name);
+        const int s = snprintf(sha_path, sizeof sha_path, "%s/%s.sha256", out_dir, part->name);
+        const int i = snprintf(info_path, sizeof info_path, "%s/%s.info", out_dir, part->name);
+        if (d <= 0 || d >= (int)sizeof dir_root || s <= 0 || s >= (int)sizeof sha_path ||
+            i <= 0 || i >= (int)sizeof info_path) {
+            setmsg(r->message, sizeof r->message, "output path for %s does not fit", part->name);
+            goto cleanup;
+        }
+    }
+
+    r->stage = "open";
+    r->rc = fsOpenBisFileSystem(&bis_fs, (FsBisPartitionId)part->id, "");
+    if (R_FAILED(r->rc)) {
+        setmsg(r->message, sizeof r->message, "OpenBisFileSystem(%u) failed", part->id);
+        goto cleanup;
+    }
+    bis_open = true;
+
+    r->rc = fs_measure_tree(&bis_fs, "/", &total_bytes, &total_files);
+    if (R_FAILED(r->rc)) {
+        setmsg(r->message, sizeof r->message, "scanning %s filesystem failed", part->name);
+        goto cleanup;
+    }
+    r->source_size = total_bytes;
+
+    entries = malloc(32 * sizeof *entries);
+    if (!entries || !dir_stack_push(&stack, "/")) {
+        r->rc = NBE_RC_BAD_SIZE;
+        setmsg(r->message, sizeof r->message, "out of memory while planning %s dump", part->name);
+        goto cleanup;
+    }
+
+    r->stage = "replace";
+    r->rc = bis_delete_outputs(sd, out_dir, part->name);
+    if (R_FAILED(r->rc)) {
+        setmsg(r->message, sizeof r->message, "removing the previous %s dump failed", part->name);
+        goto cleanup;
+    }
+    replacing = true;
+
+    r->stage = "create";
+    r->rc = fsFsCreateDirectory(sd, dir_root);
+    if (R_FAILED(r->rc)) {
+        setmsg(r->message, sizeof r->message, "CreateDirectory(%s) failed", part->name);
+        goto cleanup;
+    }
+
+    r->stage = "sha256";
+    tw_open(&sha_w, sd, sha_path);
+    if (R_FAILED(sha_w.rc)) {
+        r->rc = sha_w.rc;
+        setmsg(r->message, sizeof r->message, "creating %s.sha256 failed", part->name);
+        goto cleanup;
+    }
+    sha_open = true;
+    tw_printf(&sha_w, "# SHA-256 of each file, sha256sum -c format\n");
+
+    sha256ContextCreate(&whole);
+
+    while (stack.count > 0) {
+        char cur[FS_MAX_PATH];
+        memcpy(cur, stack.paths[--stack.count], FS_MAX_PATH);
+
+        r->stage = "read";
+        r->rc = fsFsOpenDirectory(&bis_fs, cur, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles,
+                                  &dir);
+        if (R_FAILED(r->rc)) {
+            setmsg(r->message, sizeof r->message, "OpenDirectory(%s) failed", cur);
+            goto cleanup;
+        }
+        dir_open = true;
+
+        for (;;) {
+            s64 n = 0;
+            r->stage = "read";
+            r->rc = fsDirRead(&dir, &n, 32, entries);
+            if (R_FAILED(r->rc)) {
+                setmsg(r->message, sizeof r->message, "DirRead(%s) failed", cur);
+                goto cleanup;
+            }
+            if (n <= 0) break;
+
+            for (s64 i = 0; i < n; i++) {
+                if (entries[i].name[0] == '\0' || strcmp(entries[i].name, ".") == 0 ||
+                    strcmp(entries[i].name, "..") == 0)
+                    continue;
+
+                char src_path[FS_MAX_PATH], dst_path[FS_MAX_PATH];
+                if (!fs_join_path(src_path, cur, entries[i].name)) {
+                    r->stage = "plan";
+                    r->rc = 0;
+                    setmsg(r->message, sizeof r->message, "path inside %s is too long", part->name);
+                    goto cleanup;
+                }
+                const int dn = snprintf(dst_path, sizeof dst_path, "%s%s", dir_root, src_path);
+                if (dn <= 0 || dn >= (int)sizeof dst_path) {
+                    r->stage = "plan";
+                    r->rc = 0;
+                    setmsg(r->message, sizeof r->message, "output path for %s is too long", src_path);
+                    goto cleanup;
+                }
+
+                if (entries[i].type == FsDirEntryType_Dir) {
+                    r->stage = "create";
+                    r->rc = fsFsCreateDirectory(sd, dst_path);
+                    if (R_FAILED(r->rc)) {
+                        setmsg(r->message, sizeof r->message, "CreateDirectory(%s) failed",
+                               entries[i].name);
+                        goto cleanup;
+                    }
+                    if (!dir_stack_push(&stack, src_path)) {
+                        r->stage = "plan";
+                        r->rc = NBE_RC_BAD_SIZE;
+                        setmsg(r->message, sizeof r->message, "out of memory traversing %s",
+                               part->name);
+                        goto cleanup;
+                    }
+                    continue;
+                }
+
+                if (entries[i].type != FsDirEntryType_File) continue;
+
+                r->part_index = files_dumped;
+                r->stage = "read";
+                r->rc = fsFsOpenFile(&bis_fs, src_path, FsOpenMode_Read, &src_f);
+                if (R_FAILED(r->rc)) {
+                    setmsg(r->message, sizeof r->message, "OpenFile(%s) failed", src_path);
+                    goto cleanup;
+                }
+                src_open = true;
+
+                s64 fsize = 0;
+                r->rc = fsFileGetSize(&src_f, &fsize);
+                if (R_SUCCEEDED(r->rc) && fsize < 0) r->rc = NBE_RC_BAD_SIZE;
+                if (R_FAILED(r->rc)) {
+                    setmsg(r->message, sizeof r->message, "GetSize(%s) failed", src_path);
+                    goto cleanup;
+                }
+
+                r->stage = "create";
+                r->rc = fsFsCreateFile(sd, dst_path, fsize, 0);
+                if (R_FAILED(r->rc)) {
+                    setmsg(r->message, sizeof r->message, "CreateFile(%s, %lld bytes) failed",
+                           entries[i].name, (long long)fsize);
+                    goto cleanup;
+                }
+
+                Sha256Context fc;
+                sha256ContextCreate(&fc);
+
+                if (fsize > 0) {
+                    r->rc = fsFsOpenFile(sd, dst_path, FsOpenMode_Write, &dst_f);
+                    if (R_FAILED(r->rc)) {
+                        setmsg(r->message, sizeof r->message, "OpenFile(%s) for writing failed",
+                               entries[i].name);
+                        goto cleanup;
+                    }
+                    dst_open = true;
+
+                    for (s64 off = 0; off < fsize; ) {
+                        const size_t chunk = fsize - off < (s64)BIS_CHUNK_SIZE
+                                                 ? (size_t)(fsize - off)
+                                                 : (size_t)BIS_CHUNK_SIZE;
+                        u64 got = 0;
+                        r->stage = "read";
+                        r->fail_offset = off;
+                        r->rc = io_file_read(&src_f, off, g_chunk, chunk, &got);
+                        if (R_FAILED(r->rc) || got != chunk) {
+                            if (R_SUCCEEDED(r->rc)) r->rc = NBE_RC_SIZE_MISMATCH;
+                            setmsg(r->message, sizeof r->message, "read %s at 0x%llx failed",
+                                   src_path, (unsigned long long)off);
+                            goto cleanup;
+                        }
+
+                        r->stage = "write";
+                        r->rc = io_write(&dst_f, off, g_chunk, chunk);
+                        if (R_FAILED(r->rc)) {
+                            setmsg(r->message, sizeof r->message, "write %s at 0x%llx failed",
+                                   entries[i].name, (unsigned long long)off);
+                            goto cleanup;
+                        }
+
+                        sha256ContextUpdate(&fc, g_chunk, chunk);
+                        sha256ContextUpdate(&whole, g_chunk, chunk);
+                        off += (s64)chunk;
+                        done += (s64)chunk;
+
+                        if (cb && cb->progress) {
+                            BisProgress pg;
+                            memset(&pg, 0, sizeof pg);
+                            pg.part = part;
+                            pg.part_index = files_dumped;
+                            pg.parts = total_files > 0 ? total_files : 1;
+                            pg.path = src_path;
+                            pg.done = done;
+                            pg.total = total_bytes;
+                            pg.elapsed_ns = bis_now_ns() - t0;
+                            r->stage = "progress";
+                            if (!cb->progress(cb->user, &pg)) {
+                                r->status = BisDump_Cancelled;
+                                r->rc = 0;
+                                char sz[24];
+                                nbe_fmt_size(sz, sizeof sz, done);
+                                setmsg(r->message, sizeof r->message, "cancelled after %s", sz);
+                                goto cleanup;
+                            }
+                        }
+                    }
+
+                    r->stage = "close";
+                    r->rc = fsFileFlush(&dst_f);
+                    fsFileClose(&dst_f);
+                    dst_open = false;
+                    if (R_FAILED(r->rc)) {
+                        setmsg(r->message, sizeof r->message, "Flush(%s) failed", entries[i].name);
+                        goto cleanup;
+                    }
+                } else if (cb && cb->progress) {
+                    BisProgress pg;
+                    memset(&pg, 0, sizeof pg);
+                    pg.part = part;
+                    pg.part_index = files_dumped;
+                    pg.parts = total_files > 0 ? total_files : 1;
+                    pg.path = src_path;
+                    pg.done = done;
+                    pg.total = total_bytes;
+                    pg.elapsed_ns = bis_now_ns() - t0;
+                    r->stage = "progress";
+                    if (!cb->progress(cb->user, &pg)) {
+                        r->status = BisDump_Cancelled;
+                        r->rc = 0;
+                        char sz[24];
+                        nbe_fmt_size(sz, sizeof sz, done);
+                        setmsg(r->message, sizeof r->message, "cancelled after %s", sz);
+                        goto cleanup;
+                    }
+                }
+
+                fsFileClose(&src_f);
+                src_open = false;
+
+                // Verify destination file length on SD.
+                r->stage = "verify";
+                r->fail_offset = -1;
+                {
+                    FsFile vf;
+                    s64 got_sz = -1;
+                    r->rc = fsFsOpenFile(sd, dst_path, FsOpenMode_Read, &vf);
+                    if (R_FAILED(r->rc)) {
+                        setmsg(r->message, sizeof r->message,
+                               "OpenFile(%s) for verification failed", entries[i].name);
+                        goto cleanup;
+                    }
+                    r->rc = fsFileGetSize(&vf, &got_sz);
+                    fsFileClose(&vf);
+                    if (R_FAILED(r->rc)) {
+                        setmsg(r->message, sizeof r->message,
+                               "GetSize(%s) for verification failed", entries[i].name);
+                        goto cleanup;
+                    }
+                    if (got_sz != fsize) {
+                        r->rc = NBE_RC_SIZE_MISMATCH;
+                        setmsg(r->message, sizeof r->message,
+                               "%s holds %lld bytes, expected %lld",
+                               entries[i].name, (long long)got_sz, (long long)fsize);
+                        goto cleanup;
+                    }
+                }
+
+                {
+                    u8 fh[32];
+                    char hex[65];
+                    sha256ContextGetHash(&fc, fh);
+                    nbe_fmt_hex32(fh, hex);
+                    tw_printf(&sha_w, "%s  %s%s\n", hex, part->name, src_path);
+                }
+                files_dumped++;
+            }
+        }
+
+        fsDirClose(&dir);
+        dir_open = false;
+    }
+
+    r->stage = "sha256";
+    r->rc = tw_close(&sha_w);
+    sha_open = false;
+    if (R_FAILED(r->rc)) {
+        setmsg(r->message, sizeof r->message, "writing %s.sha256 failed", part->name);
+        goto cleanup;
+    }
+
+    sha256ContextGetHash(&whole, r->sha256);
+    r->parts = files_dumped;
+    r->size = done;
+
+    r->stage = "info";
+    {
+        TextWriter w;
+        char hex[65];
+        tw_open(&w, sd, info_path);
+        tw_printf(&w, "# written by %s %s (%s)\n", NBE_APP_NAME, NBE_APP_VERSION, nbe_platform());
+        tw_printf(&w, "timestamp_unix=%lld\n", (long long)time(NULL));
+        tw_printf(&w, "partition_id=%u\n", part->id);
+        tw_printf(&w, "partition_name=%s\n", part->name);
+        tw_printf(&w, "source=bis_filesystem\n");
+        tw_printf(&w, "files=%d\n", files_dumped);
+        tw_printf(&w, "size=%lld\n", (long long)done);
+        nbe_fmt_hex32(r->sha256, hex);
+        tw_printf(&w, "sha256=%s\n", hex);
+        r->rc = tw_close(&w);
+        if (R_FAILED(r->rc)) {
+            setmsg(r->message, sizeof r->message, "writing %s.info failed", part->name);
+            goto cleanup;
+        }
+    }
+
+    r->stage = "commit";
+    const Result commit_rc = fsFsCommit(sd);
+
+    ok = true;
+    r->status = BisDump_Ok;
+    r->rc = 0;
+    r->stage = "done";
+    {
+        char sz[24];
+        nbe_fmt_size(sz, sizeof sz, done);
+        setmsg(r->message, sizeof r->message, "dumped %s as %d file(s)", sz, files_dumped);
+        if (R_FAILED(commit_rc)) {
+            size_t n = strlen(r->message);
+            snprintf(r->message + n, sizeof r->message - n, " (Commit: %08x)", (unsigned)commit_rc);
+        }
+    }
+
+cleanup:
+    if (dst_open) fsFileClose(&dst_f);
+    if (src_open) fsFileClose(&src_f);
+    if (dir_open) fsDirClose(&dir);
+    if (sha_open) (void)tw_close(&sha_w);
+    if (bis_open) fsFsClose(&bis_fs);
+    free(entries);
+    dir_stack_free(&stack);
+    r->used_bounce = g_used_bounce;
+    if (!ok && replacing) {
+        Result rc = bis_delete_outputs(sd, out_dir, part->name);
+        if (R_FAILED(rc)) {
+            size_t n = strlen(r->message);
+            snprintf(r->message + n, sizeof r->message - n,
+                     " (and deleting the leftovers failed: %08x)", (unsigned)rc);
+        }
+    }
+    r->elapsed_ns = bis_now_ns() - t0;
+    return r->status;
+}
+
 BisDumpStatus bis_dump_range(const BisPartition* part, FsFileSystem* sd, const char* out_dir,
                              bool split, const BisRange* range, const BisCallbacks* cb,
                              BisDumpResult* r) {
+    if (part->is_fs) {
+        if (range && (range->start != 0 || range->length != 0)) {
+            memset(r, 0, sizeof *r);
+            r->status = BisDump_Error;
+            r->stage = "plan";
+            r->fail_offset = -1;
+            r->part_index = -1;
+            r->plaintext = -1;
+            r->is_fs = true;
+            setmsg(r->message, sizeof r->message,
+                   "partial dumps are not supported for filesystem partitions");
+            return r->status;
+        }
+        return bis_dump_fs(part, sd, out_dir, cb, r);
+    }
     FsStorage st;
     FsFile f;
     BisPlan plan;
@@ -879,8 +1460,269 @@ refused:
     return true;
 }
 
+static bool serve_fslist(NbeLink* link, const char* args, BisServeResult* r) {
+    unsigned long long id = 0;
+    const u64 t0 = bis_now_ns();
+    FsFileSystem fs;
+    DirStack stack = { NULL, 0, 0 };
+    FsDirectoryEntry* entries = NULL;
+    Result rc = 0;
+
+    r->refused = false;
+    r->stage = "parse";
+    const char* p = args;
+    take_spaces(&p);
+    bool ok = take_number(&p, &id);
+    take_spaces(&p);
+    if (!ok || *p != '\0' || id != 28) {
+        rc = NBE_RC_NET_REQUEST;
+        (void)link_err(link, rc, "parse");
+        r->rc = rc;
+        r->refused = true;
+        return true;
+    }
+
+    r->stage = "open";
+    memset(&fs, 0, sizeof fs);
+    rc = fsOpenBisFileSystem(&fs, (FsBisPartitionId)(u32)id, "");
+    if (R_FAILED(rc)) {
+        (void)link_err(link, rc, "open");
+        r->rc = rc;
+        r->refused = true;
+        r->elapsed_ns = bis_now_ns() - t0;
+        return true;
+    }
+
+    entries = malloc(32 * sizeof *entries);
+    if (!entries || !dir_stack_push(&stack, "/")) {
+        free(entries);
+        dir_stack_free(&stack);
+        fsFsClose(&fs);
+        r->rc = NBE_RC_BAD_SIZE;
+        r->stage = "open";
+        (void)link_err(link, r->rc, "open");
+        r->refused = true;
+        r->elapsed_ns = bis_now_ns() - t0;
+        return true;
+    }
+
+    bool alive = true;
+    while (stack.count > 0 && alive) {
+        char cur[FS_MAX_PATH];
+        memcpy(cur, stack.paths[--stack.count], FS_MAX_PATH);
+
+        FsDir dir;
+        memset(&dir, 0, sizeof dir);
+        r->stage = "read";
+        rc = fsFsOpenDirectory(&fs, cur, FsDirOpenMode_ReadDirs | FsDirOpenMode_ReadFiles, &dir);
+        if (R_FAILED(rc)) {
+            alive = false;
+            break;
+        }
+        for (;;) {
+            s64 n = 0;
+            r->stage = "read";
+            rc = fsDirRead(&dir, &n, 32, entries);
+            if (R_FAILED(rc)) {
+                alive = false;
+                break;
+            }
+            if (n <= 0) break;
+            for (s64 i = 0; i < n; i++) {
+                if (entries[i].name[0] == '\0' || strcmp(entries[i].name, ".") == 0 ||
+                    strcmp(entries[i].name, "..") == 0)
+                    continue;
+                char sub[FS_MAX_PATH];
+                if (!fs_join_path(sub, cur, entries[i].name)) continue;
+                char line[FS_MAX_PATH + 48];
+                if (entries[i].type == FsDirEntryType_Dir) {
+                    snprintf(line, sizeof line, "DIR %s\n", sub);
+                    r->stage = "send";
+                    rc = link_line(link, line);
+                    if (R_FAILED(rc) || !dir_stack_push(&stack, sub)) {
+                        if (R_SUCCEEDED(rc)) rc = NBE_RC_BAD_SIZE;
+                        alive = false;
+                        break;
+                    }
+                } else if (entries[i].type == FsDirEntryType_File) {
+                    snprintf(line, sizeof line, "FILE %lld %s\n", (long long)entries[i].file_size,
+                             sub);
+                    r->stage = "send";
+                    rc = link_line(link, line);
+                    if (R_FAILED(rc)) {
+                        alive = false;
+                        break;
+                    }
+                }
+            }
+            if (!alive) break;
+        }
+        fsDirClose(&dir);
+    }
+
+    if (alive) {
+        r->stage = "send";
+        rc = link_line(link, "END\n");
+        if (R_FAILED(rc)) alive = false;
+    }
+
+    free(entries);
+    dir_stack_free(&stack);
+    fsFsClose(&fs);
+    r->rc = alive ? 0 : rc;
+    if (alive) r->stage = "done";
+    r->elapsed_ns = bis_now_ns() - t0;
+    return alive;
+}
+
+static bool serve_fsread(NbeLink* link, const char* args, const BisTable* t,
+                         const BisCallbacks* cb, BisServeResult* r) {
+    unsigned long long id = 0;
+    char req_path[FS_MAX_PATH], head[64], tail[80], hex[65];
+    FsFileSystem fs;
+    FsFile f;
+    Sha256Context sha;
+    BisPartition anon;
+    const BisPartition* shown;
+    const u64 t0 = bis_now_ns();
+    s64 size = 0, sent = 0;
+    Result rc;
+
+    r->start = r->length = r->sent = 0;
+    r->refused = false;
+    r->stage = "parse";
+
+    const char* p = args;
+    take_spaces(&p);
+    bool ok = take_number(&p, &id);
+    if (!ok || (*p != ' ' && *p != '\t') || id != 28) {
+        rc = NBE_RC_NET_REQUEST;
+        (void)link_err(link, rc, "parse");
+        r->rc = rc;
+        r->refused = true;
+        return true;
+    }
+    take_spaces(&p);
+    const size_t plen = strlen(p);
+    if (plen == 0 || plen >= FS_MAX_PATH || p[0] != '/') {
+        rc = NBE_RC_NET_REQUEST;
+        (void)link_err(link, rc, "parse");
+        r->rc = rc;
+        r->refused = true;
+        return true;
+    }
+    memset(req_path, 0, sizeof req_path);
+    memcpy(req_path, p, plen);
+
+    r->stage = "open";
+    memset(&fs, 0, sizeof fs);
+    memset(&f, 0, sizeof f);
+    rc = fsOpenBisFileSystem(&fs, (FsBisPartitionId)(u32)id, "");
+    if (R_FAILED(rc)) {
+        (void)link_err(link, rc, "open");
+        r->rc = rc;
+        r->refused = true;
+        r->elapsed_ns = bis_now_ns() - t0;
+        return true;
+    }
+    rc = fsFsOpenFile(&fs, req_path, FsOpenMode_Read, &f);
+    if (R_FAILED(rc)) {
+        fsFsClose(&fs);
+        (void)link_err(link, rc, "open");
+        r->rc = rc;
+        r->refused = true;
+        r->elapsed_ns = bis_now_ns() - t0;
+        return true;
+    }
+    rc = fsFileGetSize(&f, &size);
+    if (R_SUCCEEDED(rc) && size < 0) rc = NBE_RC_BAD_SIZE;
+    if (R_FAILED(rc)) {
+        fsFileClose(&f);
+        fsFsClose(&fs);
+        (void)link_err(link, rc, "open");
+        r->rc = rc;
+        r->refused = true;
+        r->elapsed_ns = bis_now_ns() - t0;
+        return true;
+    }
+    r->length = size;
+
+    snprintf(head, sizeof head, "OK %lld\n", (long long)size);
+    r->stage = "send";
+    rc = link_line(link, head);
+    if (R_FAILED(rc)) goto dropped;
+
+    shown = t ? bis_table_find(t, (u32)id) : NULL;
+    if (!shown) {
+        memset(&anon, 0, sizeof anon);
+        anon.id = (u32)id;
+        anon.size = size;
+        anon.is_fs = true;
+        snprintf(anon.name, sizeof anon.name, "Id_%u", anon.id);
+        shown = &anon;
+    }
+
+    sha256ContextCreate(&sha);
+    while (sent < size) {
+        const s64 rest = size - sent;
+        const size_t n = rest < (s64)BIS_CHUNK_SIZE ? (size_t)rest : (size_t)BIS_CHUNK_SIZE;
+        u64 got = 0;
+
+        r->stage = "read";
+        rc = io_file_read(&f, sent, g_chunk, n, &got);
+        if (R_FAILED(rc) || got != n) {
+            if (R_SUCCEEDED(rc)) rc = NBE_RC_SIZE_MISMATCH;
+            goto dropped;
+        }
+        sha256ContextUpdate(&sha, g_chunk, n);
+        r->stage = "send";
+        rc = link->send_all(link->user, g_chunk, n);
+        if (R_FAILED(rc)) goto dropped;
+        sent += (s64)n;
+        r->sent = sent;
+        if (cb && cb->progress) {
+            BisProgress pg;
+            memset(&pg, 0, sizeof pg);
+            pg.part = shown;
+            pg.part_index = 0;
+            pg.parts = 1;
+            pg.path = req_path;
+            pg.done = sent;
+            pg.total = size;
+            pg.elapsed_ns = bis_now_ns() - t0;
+            pg.network = true;
+            pg.note = r->request;
+            if (!cb->progress(cb->user, &pg)) {
+                r->cancelled = true;
+                rc = 0;
+                goto dropped;
+            }
+        }
+    }
+    sha256ContextGetHash(&sha, r->sha256);
+    nbe_fmt_hex32(r->sha256, hex);
+    snprintf(tail, sizeof tail, "SHA256 %s\n", hex);
+    r->stage = "send";
+    rc = link_line(link, tail);
+    if (R_FAILED(rc)) goto dropped;
+
+    fsFileClose(&f);
+    fsFsClose(&fs);
+    r->rc = 0;
+    r->stage = "done";
+    r->elapsed_ns = bis_now_ns() - t0;
+    return true;
+
+dropped:
+    fsFileClose(&f);
+    fsFsClose(&fs);
+    r->rc = rc;
+    r->elapsed_ns = bis_now_ns() - t0;
+    return false;
+}
+
 void bis_serve(NbeLink* link, const BisTable* table, const BisCallbacks* cb, BisServeResult* r) {
-    char line[256];
+    char line[FS_MAX_PATH + 32];
 
     memset(r, 0, sizeof *r);
     for (;;) {
@@ -916,6 +1758,10 @@ void bis_serve(NbeLink* link, const BisTable* table, const BisCallbacks* cb, Bis
             if (!serve_range(link, line + 5, table, true, cb, r)) return;
         } else if (strncmp(line, "HASH ", 5) == 0) {
             if (!serve_range(link, line + 5, table, false, cb, r)) return;
+        } else if (strncmp(line, "FSLIST ", 7) == 0) {
+            if (!serve_fslist(link, line + 7, r)) return;
+        } else if (strncmp(line, "FSREAD ", 7) == 0) {
+            if (!serve_fsread(link, line + 7, table, cb, r)) return;
         } else {
             r->rc = NBE_RC_NET_REQUEST;
             r->stage = "parse";

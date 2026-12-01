@@ -44,7 +44,6 @@ Result appletSetAutoSleepDisabled(bool flag);
 void svcSleepThread(s64 ns);
 u32  hosversionGet(void);
 FsFileSystem* fsdevGetDeviceFileSystem(const char* name);
-Result fsFsCreateDirectory(FsFileSystem* fs, const char* path); // mkdir, "exists" is fine
 
 // ---- the script ------------------------------------------------------------------------------
 // Every padUpdate() takes the next entry and then reports the button as released again.

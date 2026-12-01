@@ -28,17 +28,40 @@ typedef uint8_t u8;
 
 typedef enum { FsDirEntryType_Dir = 0, FsDirEntryType_File = 1 } FsDirEntryType;
 typedef enum { FsOpenMode_Read = 1, FsOpenMode_Write = 2, FsOpenMode_Append = 4 } FsOpenMode;
+typedef enum { FsReadOption_None = 0 } FsReadOption;
 typedef enum { FsWriteOption_None = 0, FsWriteOption_Flush = 1 } FsWriteOption;
+typedef enum {
+    FsDirOpenMode_ReadDirs = 1,
+    FsDirOpenMode_ReadFiles = 2,
+    FsDirOpenMode_NoFileSize = 1u << 31,
+} FsDirOpenMode;
 typedef int FsBisPartitionId;
+
+typedef struct {
+    char name[FS_MAX_PATH];
+    u8 pad[3];
+    int8_t type;
+    u8 pad2[3];
+    s64 file_size;
+} FsDirectoryEntry;
 
 typedef struct { FILE* fp; s64 size; u32 id; } FsStorage;
 typedef struct { FILE* fp; s64 size; u32 mode; char path[FS_MAX_PATH]; } FsFile;
 typedef struct { const char* root; } FsFileSystem;
+typedef struct { void* dirp; char full_path[2048]; u32 mode; } FsDir;
 
 Result fsOpenBisStorage(FsStorage* out, FsBisPartitionId id);
 Result fsStorageGetSize(FsStorage* s, s64* out);
 Result fsStorageRead(FsStorage* s, s64 off, void* buf, u64 size);
 void   fsStorageClose(FsStorage* s);
+
+Result fsOpenBisFileSystem(FsFileSystem* out, FsBisPartitionId id, const char* string);
+void   fsFsClose(FsFileSystem* fs);
+Result fsFsCreateDirectory(FsFileSystem* fs, const char* path);
+Result fsFsDeleteDirectoryRecursively(FsFileSystem* fs, const char* path);
+Result fsFsOpenDirectory(FsFileSystem* fs, const char* path, u32 mode, FsDir* out);
+Result fsDirRead(FsDir* d, s64* total_entries, size_t max_entries, FsDirectoryEntry* buf);
+void   fsDirClose(FsDir* d);
 
 Result fsFsCreateFile(FsFileSystem* fs, const char* path, s64 size, u32 option);
 Result fsFsOpenFile(FsFileSystem* fs, const char* path, u32 mode, FsFile* out);
@@ -61,6 +84,7 @@ void sha256ContextGetHash(Sha256Context* ctx, void* dst);
 // Every function below resets the whole simulated world: storages, SD card, faults.
 void shim_init(const char* sd_root);
 void shim_storage_set(u32 id, const char* image_path); // OpenBisStorage(id) yields this file
+void shim_bisfs_set(u32 id, const char* root_dir);     // OpenBisFileSystem(id) yields this dir
 void shim_storage_deny(u32 id, Result rc);             // OpenBisStorage(id) fails with rc
 void shim_storage_getsize(Result rc, s64 reported);    // what fsStorageGetSize answers (rc 0: reported)
 void shim_fail_delete(const char* path_ends_with, Result rc); // DeleteFile of such a path fails
